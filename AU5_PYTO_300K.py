@@ -609,6 +609,44 @@ def _live_score(rows):
         details.append([round(mix[d], 6) for d in range(10)])
     return pos_names, groups, details
 
+
+def _live_position_selector(rows, max_tests=300):
+    """Rank positions by strict walk-forward Top-5 hit rates."""
+    names = ["万", "千", "百", "十", "个"]
+    if len(rows) < 30:
+        return {"tests": 0, "selected_position": None, "ranking": [],
+                "has_verified_edge": False, "note": "连续历史不足30期，暂不选择位置。"}
+    first = max(20, len(rows) - max_tests)
+    hits, tests = [0] * 5, 0
+    for target_idx in range(first, len(rows)):
+        _, groups, _ = _live_score(rows[:target_idx])
+        actual = rows[target_idx]["code"]
+        for p in range(5):
+            hits[p] += int(actual[p] in groups[p])
+        tests += 1
+    ranked = []
+    for p, name in enumerate(names):
+        rate = hits[p] / tests
+        z = 1.96
+        den = 1.0 + z*z/tests
+        center = rate + z*z/(2.0*tests)
+        margin = z * math.sqrt((rate*(1.0-rate) + z*z/(4.0*tests))/tests)
+        lower = (center-margin)/den
+        ranked.append({"position": name, "hits": hits[p], "tests": tests,
+                       "top5_hit_rate": rate, "wilson95_lower": lower})
+    ranked.sort(key=lambda x: (x["wilson95_lower"], x["top5_hit_rate"]), reverse=True)
+    best = ranked[0]
+    edge = bool(tests >= 100 and best["wilson95_lower"] > 0.5)
+    return {"tests": tests, "selected_position": best["position"],
+            "selected_top5_hit_rate": best["top5_hit_rate"],
+            "selected_wilson95_lower": best["wilson95_lower"],
+            "ranking": ranked, "has_verified_edge": edge,
+            "random_top5_reference": 0.5,
+            "method": "strict chronological walk-forward; target excluded",
+            "note": ("95%置信下界高于50%随机基准，但不保证下一轮命中。"
+                     if edge else "尚无充分证据证明任何位置稳定超过50%随机基准；暂按历史排名选择。")}
+
+
 def _live_walkforward_audit(rows, max_tests=800):
     """Incremental strict walk-forward audit; avoids rescanning the full prefix per target."""
     if len(rows) < 25:
@@ -765,6 +803,7 @@ def live_api68_run(base):
     if len(rows) < 20:
         raise RuntimeError("实时历史只有 " + str(len(rows)) + " 期连续有效数据（至少需要20期）；已停止输出号码，避免伪造走势。")
     audit = _live_walkforward_audit(rows, max_tests=800)
+    selector = _live_position_selector(rows, max_tests=300)
     names, groups, probs = _live_score(rows)
     next_issue_raw = data.get("drawIssue")
     target_issue = int(next_issue_raw) if str(next_issue_raw or "").isdigit() else int(latest_issue) + 1
@@ -782,6 +821,7 @@ def live_api68_run(base):
         "five_digit_groups": groups,
         "probabilities": probs,
         "walkforward_audit": audit,
+        "position_selector": selector,
     }
     log = base / LIVE_PREDICTIONS_FILE
     # Idempotency: never append a second snapshot for the same anchor/target pair.
@@ -807,6 +847,14 @@ def live_api68_run(base):
     print("连续有效历史：", len(rows), "期 | API给出的下一目标期号：", target_issue)
     for name, group in zip(names, groups):
         print(name + "位五码：" + group)
+    print("\\n下一轮单位置命中选择器（近", selector["tests"], "期严格样本外）：")
+    if selector.get("selected_position"):
+        print("本轮暂选位置：", selector["selected_position"], "位")
+        print("该位置历史五码命中率：", round(selector["selected_top5_hit_rate"] * 100, 2), "%")
+        print("95%置信下界：", round(selector["selected_wilson95_lower"] * 100, 2), "%")
+        print("五位置历史排名：", [(x["position"], round(x["top5_hit_rate"] * 100, 2)) for x in selector["ranking"]])
+        print("优势检验：", "通过（仍不保证下一轮）" if selector["has_verified_edge"] else "未证明超过随机基准")
+        print("说明：", selector["note"])
     print("\n近期开奖严格滚动回测：", audit["tests"], "期")
     if audit["tests"]:
         print("五位置同时命中：", audit["all_five_hits"], "/", audit["tests"], "=", round(audit["all_five_hit_rate"] * 100, 2), "%")
