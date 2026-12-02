@@ -830,10 +830,15 @@ def main():
     parser.add_argument("--rebuild", action="store_true", help="明确要求重建数据库（会清除旧预测/反馈）")
     parser.add_argument("--predict", action="store_true", help="用最新模型生成并保存下一期五组五码快照")
     parser.add_argument("--settle", nargs=2, metavar=("ISSUE", "CODE"), help="结算已开奖期号和五位号码")
-    args = parser.parse_args()
-    # Pyto's Run button normally supplies no command-line arguments.
-    # Dispatch the configured action before any early return.
-    if len(sys.argv) == 1:
+    # Pyto may append runtime arguments to sys.argv. Ignore unknown arguments
+    # and detect only options explicitly supported by this script; otherwise
+    # the configured PYTO_ACTION must still run when the user taps Run.
+    args, unknown_args = parser.parse_known_args()
+    supported_options = {"--data-dir", "--db", "--report", "--rebuild", "--predict", "--settle"}
+    cli_requested = any(
+        arg.split("=", 1)[0] in supported_options for arg in sys.argv[1:]
+    )
+    if not cli_requested:
         action = str(PYTO_ACTION).strip().lower()
         if action == "live":
             live_api68_run(resolve_data_dir(args.data_dir))
