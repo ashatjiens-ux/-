@@ -559,23 +559,32 @@ def _live_score(rows):
         details.append([round(mix[d], 6) for d in range(10)])
     return pos_names, groups, details
 
-def _live_walkforward_audit(rows, max_tests=300):
+def _live_walkforward_audit(rows, max_tests=800):
     """Each historical prediction uses only draws strictly before its target."""
     if len(rows) < 25:
         return {"tests": 0, "all_five_hits": 0, "all_five_hit_rate": None, "position_top5_hit_rates": []}
     first = max(20, len(rows) - max_tests - 1)
     tests, all_five, pos_hits = 0, 0, [0] * 5
+    miss_streak, max_miss_streak = 0, 0
     for target_idx in range(first, len(rows)):
         _, groups, _ = _live_score(rows[:target_idx])
         actual = rows[target_idx]["code"]
         hits = [actual[p] in groups[p] for p in range(5)]
         tests += 1
-        all_five += int(all(hits))
+        joint_hit = all(hits)
+        all_five += int(joint_hit)
+        if joint_hit:
+            miss_streak = 0
+        else:
+            miss_streak += 1
+            max_miss_streak = max(max_miss_streak, miss_streak)
         for p, hit in enumerate(hits):
             pos_hits[p] += int(hit)
     return {"tests": tests, "all_five_hits": all_five,
             "all_five_hit_rate": all_five / tests if tests else None,
             "position_top5_hit_rates": [x / tests for x in pos_hits] if tests else [],
+            "longest_consecutive_no_joint_hit": max_miss_streak,
+            "random_independent_joint_reference": 0.03125,
             "method": "chronological walk-forward; target draw excluded"}
 
 
@@ -612,9 +621,10 @@ def live_api68_run(base):
                     history[int(r["issue"])] = r
         except Exception:
             print("提示：本地实时缓存无法读取，将重新建立。")
-    # Query both today and yesterday to cover day rollover.
+    # Fetch the latest 14 calendar days on every fresh run; local cache retains older rows.
     today = datetime.now().date()
-    for day in (today - timedelta(days=1), today):
+    for offset in range(13, -1, -1):
+        day = today - timedelta(days=offset)
         url = LIVE_HISTORY_URL + "?" + urlencode({"lotCode": "10010", "date": day.isoformat()})
         try:
             hist_json, _, _ = _http_json(url)
@@ -633,7 +643,7 @@ def live_api68_run(base):
     if len(rows) < 20:
         raise RuntimeError("实时历史只有 " + str(len(rows)) + " 期连续有效数据（至少需要20期）；已停止输出号码，避免伪造走势。")
     hist_path.write_text(json.dumps(rows[-3000:], ensure_ascii=False, indent=2), encoding="utf-8")
-    audit = _live_walkforward_audit(rows)
+    audit = _live_walkforward_audit(rows, max_tests=800)
     names, groups, probs = _live_score(rows)
     next_issue_raw = data.get("drawIssue")
     target_issue = int(next_issue_raw) if str(next_issue_raw or "").isdigit() else int(latest_issue) + 1
@@ -665,6 +675,12 @@ def live_api68_run(base):
     if audit["tests"]:
         print("五位置同时命中：", audit["all_five_hits"], "/", audit["tests"], "=", round(audit["all_five_hit_rate"] * 100, 2), "%")
         print("万千百十个各自Top5命中率：", [round(x * 100, 2) for x in audit["position_top5_hit_rates"]], "%")
+        print("最长连续五位置未同时命中：", audit["longest_consecutive_no_joint_hit"], "期")
+        print("随机独立位置理论联合基准：3.125%")
+        if audit["all_five_hit_rate"] <= 0.03125:
+            print("审计结论：当前模型未超过理论随机基准，不应视为已验证优势模型。")
+        else:
+            print("审计提示：高于理论随机基准仍需更长独立样本确认，不能据此保证未来命中。")
     print("说明：加入整组上一期开奖状态的相似转移信息；仅为概率候选，不保证命中。")
     print("本轮记录已保存：", log)
     print("历史缓存：", hist_path)
