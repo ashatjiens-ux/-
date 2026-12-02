@@ -585,14 +585,69 @@ def _live_score(rows):
     return pos_names, groups, details
 
 def _live_walkforward_audit(rows, max_tests=800):
-    """Each historical prediction uses only draws strictly before its target."""
+    """Incremental strict walk-forward audit; avoids rescanning the full prefix per target."""
     if len(rows) < 25:
         return {"tests": 0, "all_five_hits": 0, "all_five_hit_rate": None, "position_top5_hit_rates": []}
+
     first = max(20, len(rows) - max_tests - 1)
+    decay = math.exp(-1.0 / 180.0)
+    freq_counts = [[0.0] * 10 for _ in range(5)]
+    transition_counts = [[[0.0] * 10 for _ in range(10)] for _ in range(5)]
+    # previous full five-digit state -> next-draw digit counts by position
+    context_counts = {}
+
+    # Build the sufficient statistics for the first target's historical prefix.
+    for age, row in enumerate(reversed(rows[:first])):
+        factor = math.exp(-age / 180.0)
+        for p, ch in enumerate(row["code"]):
+            freq_counts[p][int(ch)] += factor
+    for a, b in zip(rows[:first], rows[1:first]):
+        if int(a["issue"]) + 1 != int(b["issue"]):
+            continue
+        state = a["code"]
+        bucket = context_counts.setdefault(state, [[0.0] * 10 for _ in range(5)])
+        for p in range(5):
+            prev_digit, next_digit = int(a["code"][p]), int(b["code"][p])
+            transition_counts[p][prev_digit][next_digit] += 1.0
+            bucket[p][next_digit] += 1.0
+
     tests, all_five, pos_hits = 0, 0, [0] * 5
-    miss_streak, max_miss_streak = 0, 0
+    miss_streak = max_miss_streak = 0
+
     for target_idx in range(first, len(rows)):
-        _, groups, _ = _live_score(rows[:target_idx])
+        anchor = rows[target_idx - 1]
+        last_code = anchor["code"]
+        groups = []
+        for p in range(5):
+            counts = freq_counts[p]
+            total = sum(counts) + 10.0
+            freq = [(x + 1.0) / total for x in counts]
+
+            same = transition_counts[p][int(last_code[p])]
+            same_total = sum(same)
+            same_prob = ([(same[d] + 3.0 * freq[d]) / (same_total + 3.0)
+                          for d in range(10)] if same_total else freq)
+
+            context = [0.0] * 10
+            exact = context_counts.get(last_code)
+            if exact:
+                for d in range(10): context[d] += exact[p][d]
+            for q in range(5):
+                for digit in "0123456789":
+                    if digit == last_code[q]:
+                        continue
+                    neighbor = last_code[:q] + digit + last_code[q + 1:]
+                    bucket = context_counts.get(neighbor)
+                    if bucket:
+                        for d in range(10): context[d] += 0.25 * bucket[p][d]
+            context_total = sum(context)
+            context_prob = ([(context[d] + 5.0 * freq[d]) / (context_total + 5.0)
+                             for d in range(10)] if context_total else freq)
+            mix = [0.50 * freq[d] + 0.30 * same_prob[d] + 0.20 * context_prob[d]
+                   for d in range(10)]
+            order = sorted(range(10), key=lambda d: (-mix[d], d))
+            groups.append("".join(str(d) for d in order[:5]))
+
         actual = rows[target_idx]["code"]
         hits = [actual[p] in groups[p] for p in range(5)]
         tests += 1
@@ -605,12 +660,24 @@ def _live_walkforward_audit(rows, max_tests=800):
             max_miss_streak = max(max_miss_streak, miss_streak)
         for p, hit in enumerate(hits):
             pos_hits[p] += int(hit)
+
+        # Reveal the target only after scoring it, then incrementally update state.
+        if int(anchor["issue"]) + 1 == int(rows[target_idx]["issue"]):
+            bucket = context_counts.setdefault(last_code, [[0.0] * 10 for _ in range(5)])
+            for p in range(5):
+                prev_digit, next_digit = int(last_code[p]), int(actual[p])
+                transition_counts[p][prev_digit][next_digit] += 1.0
+                bucket[p][next_digit] += 1.0
+        for p, ch in enumerate(actual):
+            for d in range(10): freq_counts[p][d] *= decay
+            freq_counts[p][int(ch)] += 1.0
+
     return {"tests": tests, "all_five_hits": all_five,
             "all_five_hit_rate": all_five / tests if tests else None,
             "position_top5_hit_rates": [x / tests for x in pos_hits] if tests else [],
             "longest_consecutive_no_joint_hit": max_miss_streak,
             "random_independent_joint_reference": 0.03125,
-            "method": "chronological walk-forward; target draw excluded"}
+            "method": "incremental chronological walk-forward; target excluded until scored"}
 
 
 def live_api68_run(base):
