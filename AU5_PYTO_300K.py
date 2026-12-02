@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""AU5 300K local history learning system (Python 3.10+; NumPy required).
+
+No network access. Five positions are modelled independently and all five
+position-specific five-digit groups are retained. Predictions are snapshotted
+before settlement; settlement is a separate operation.
+
+For Pyto: place this script and the source history files in ~/Documents, then
+run it. It will create au5_learning.sqlite3 and local audit/report files.
+"""
+from __future__ import annotations
+import csv, json, os, sqlite3, sys, math, hashlib, argparse
+from pathlib import Path
+from collections import deque, Counter
+from datetime import datetime
+try:
+    import numpy as np
+except Exception:
+    np = None
+
+APP_NAME = "AU5_300K"
+DEFAULT_DIR = Path(__file__).resolve().parent
+PYTO_ACTION = "train"  # train / predict / settle
+PYTO_SETTLE_ISSUE = ""
+PYTO_SETTLE_CODE = ""
+DB_NAME = "au5_learning.sqlite3"
+REPORT_NAME = "au5_initial_learning_report.json"
+
+# Source priority: API68 verified > recent CSV > full historical TXT.
+SOURCE_FILES = [
+    ("api68_verified_history_through_51373085.csv", "api68_verified"),
+    ("au_lucky5_30days.csv", "recent_csv"),
+    ("australia5_history_all.txt", "full_history_txt"),
+]
+
+
+def _valid_code(code: str) -> bool:
+    return len(code) == 5 and code.isdigit()
+
+
+def load_sources(base: Path):
+    by_issue = {}
+    source_counts = Counter()
+    invalid = []
+    conflicts = []
+    priorities = {"full_history_txt": 1, "recent_csv": 2, "api68_verified": 3}
+
+    for filename, source in SOURCE_FILES:
+        path = base / filename
+        if not path.exists():
+            continue
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        if filename.endswith(".txt"):
+            with path.open("r", encoding="utf-8-sig", errors="replace") as f:
+                for line_no, line in enumerate(f, 1):
+                    parts = line.strip().split()
+                    if len(parts) < 3:
+                        if line.strip(): invalid.append((filename, line_no, "bad_columns"))
+                        continue
+                    issue, code, draw_time = parts[0], parts[1], " ".join(parts[2:])
+                    _add_row(by_issue, source_counts, invalid, conflicts, filename,
+                             line_no, issue, code, draw_time, source, priorities)
+        else:
+            with path.open("r", encoding="utf-8-sig", newline="") as f:
+                reader = csv.DictReader(f)
+                for line_no, row in enumerate(reader, 2):
+                    issue = row.get("issue") or row.get("期号") or ""
+                    code = row.get("code") or row.get("号码") or ""
+                    draw_time = row.get("draw_time") or row.get("开奖时间") or ""
+                    _add_row(by_issue, source_counts, invalid, conflicts, filename,
+                             line_no, issue, code, draw_time, source, priorities)
+        source_counts[source + "_sha256"] = digest
+
+    rows = [by_issue[k] for k in sorted(by_issue)]
+    return rows, source_counts, invalid, conflicts
+
+
+def _add_row(by_issue, source_counts, invalid, conflicts, filename, line_no,
+             issue, code, draw_time, source, priorities):
+    issue = str(issue).strip()
+    code = str(code).strip().replace(",", "").replace(" ", "")
+    draw_time = str(draw_time).strip()
+    if not issue.isdigit() or not _valid_code(code):
+        invalid.append((filename, line_no, "invalid_issue_or_five_digit_code"))
+        return
+    rec = {"issue": int(issue), "code": code, "draw_time": draw_time, "source": source}
+    source_counts[source] += 1
+    old = by_issue.get(rec["issue"])
+    if old is None:
+        by_issue[rec["issue"]] = rec
+    else:
+        if old["code"] != code:
+            conflicts.append({"issue": rec["issue"], "old_code": old["code"],
+                              "new_code": code, "old_source": old["source"],
+                              "new_source": source})
+        if priorities[source] > priorities[old["source"]]:
+            by_issue[rec["issue"]] = rec
+
+
+def create_database(db_path: Path, rows, source_counts, invalid, conflicts, rebuild=False):
+    if rebuild and db_path.exists():
+        db_path.unlink()
+    con = sqlite3.connect(str(db_path))
+    cur = con.cursor()
+    cur.executescript("""
+    PRAGMA journal_mode=WAL;
+    PRAGMA synchronous=NORMAL;
+    CREATE TABLE IF NOT EXISTS draws(
+      issue INTEGER PRIMARY KEY, draw_time TEXT, code TEXT NOT NULL,
+      d0 INTEGER NOT NULL, d1 INTEGER NOT NULL, d2 INTEGER NOT NULL,
+      d3 INTEGER NOT NULL, d4 INTEGER NOT NULL, source TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS predictions(
+      prediction_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      anchor_issue INTEGER NOT NULL, target_issue INTEGER,
+      created_at TEXT NOT NULL, model_version TEXT NOT NULL,
+      payload_json TEXT NOT NULL, settled INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS feedback(
+      issue INTEGER NOT NULL, position INTEGER NOT NULL, actual_digit INTEGER NOT NULL,
+      hit INTEGER NOT NULL, miss_streak INTEGER NOT NULL, model_version TEXT NOT NULL,
+      PRIMARY KEY(issue, position)
+    );
+    CREATE TABLE IF NOT EXISTS model_runs(
+      run_id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL,
+      dataset_rows INTEGER NOT NULL, train_end_issue INTEGER, validation_end_issue INTEGER,
+      test_start_issue INTEGER, test_end_issue INTEGER, report_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_draws_time ON draws(draw_time);
+    CREATE INDEX IF NOT EXISTS idx_predictions_anchor ON predictions(anchor_issue);
+    """)
+    priorities = {"full_history_txt": 1, "recent_csv": 2, "api68_verified": 3, "manual": 4}
+    for r in rows:
+        existing = cur.execute("SELECT code, source FROM draws WHERE issue=?", (r["issue"],)).fetchone()
+        if existing is None:
+            cur.execute("INSERT INTO draws VALUES(?,?,?,?,?,?,?,?,?)",
+                        (r["issue"], r["draw_time"], r["code"], *[int(x) for x in r["code"]], r["source"]))
+        elif existing[0] != r["code"]:
+            conflicts.append({"issue": r["issue"], "old_code": existing[0], "new_code": r["code"],
+                              "old_source": existing[1], "new_source": r["source"]})
+        elif priorities.get(r["source"], 0) > priorities.get(existing[1], 0):
+            cur.execute("UPDATE draws SET draw_time=?, source=? WHERE issue=?",
+                        (r["draw_time"], r["source"], r["issue"]))
+    con.commit()
+    # Integrity and chronology audit.
+    db_rows = cur.execute("SELECT issue, draw_time, code FROM draws ORDER BY issue").fetchall()
+    gaps = []
+    for prev, currow in zip(db_rows, db_rows[1:]):
+        delta = currow[0] - prev[0]
+        if delta > 1:
+            gaps.append({"previous_issue": prev[0], "next_issue": currow[0],
+                         "missing_issue_numbers": delta - 1,
+                         "previous_time": prev[1], "next_time": currow[1]})
+    audit = {
+        "unique_rows": len(db_rows),
+        "first_issue": db_rows[0][0] if db_rows else None,
+        "last_issue": db_rows[-1][0] if db_rows else None,
+        "first_time": db_rows[0][1] if db_rows else None,
+        "last_time": db_rows[-1][1] if db_rows else None,
+        "source_counts": dict(source_counts),
+        "invalid_rows": len(invalid),
+        "conflicting_duplicate_issues": conflicts,
+        "issue_gaps": gaps,
+        "integrity_check": cur.execute("PRAGMA integrity_check").fetchone()[0],
+    }
+    con.close()
+    return audit
+
+
+def _normalise(counts, alpha=1.0):
+    total = float(sum(counts)) + alpha * 10.0
+    return [(float(x) + alpha) / total for x in counts]
+
+
+def _project_simplex(v):
+    # Euclidean projection onto nonnegative weights summing to one.
+    u = sorted(v, reverse=True)
+    cssv = 0.0
+    rho = 0
+    for i, x in enumerate(u, 1):
+        cssv += x
+        if x - (cssv - 1.0) / i > 0:
+            rho = i
+    theta = (sum(u[:rho]) - 1.0) / rho if rho else 0.0
+    return [max(0.0, x - theta) for x in v]
+
+
+def fit_weights(val_actual_probs, iterations=250, eta=0.035):
+    # Input: rows x models, probabilities assigned to the observed digit.
+    if np is None:
+        m = len(val_actual_probs[0]); w = [1.0 / m] * m; n = len(val_actual_probs)
+        for _ in range(80):
+            grad = [0.0] * m
+            for row in val_actual_probs:
+                p = max(1e-12, sum(w[j] * row[j] for j in range(m)))
+                for j in range(m): grad[j] -= row[j] / p / n
+            w = _project_simplex([w[j] - eta * grad[j] for j in range(m)])
+        return w
+    a = np.asarray(val_actual_probs, dtype=np.float64)
+    m = a.shape[1]
+    w = np.full(m, 1.0 / m, dtype=np.float64)
+    for _ in range(iterations):
+        mix = np.maximum(a @ w, 1e-12)
+        grad = -np.mean(a / mix[:, None], axis=0)
+        w = np.asarray(_project_simplex((w - eta * grad).tolist()), dtype=np.float64)
+    return w.tolist()
+
+
+def run_walkforward(rows, report_path: Path):
+    n = len(rows)
+    if n < 10000:
+        raise ValueError("至少需要10000期有效历史记录才能执行初始滚动训练")
+    if np is None:
+        raise RuntimeError("缺少NumPy依赖。请先在Pyto的Package管理器中安装numpy，然后重新运行。")
+    train_end = int(n * 0.70)
+    val_end = int(n * 0.85)
+    test_start = val_end
+    model_names = ["freq100", "freq500", "freq2000", "global_freq", "markov1"]
+    val_n = val_end - train_end
+    test_n = n - test_start
+    val_actual = np.empty((val_n, 5, 5), dtype=np.float32)
+    test_probs = np.empty((test_n, 5, 5, 10), dtype=np.float32)
+    test_actual = np.empty((test_n, 5), dtype=np.int8)
+    test_issues = np.empty(test_n, dtype=np.int64)
+
+    windows = (100, 500, 2000)
+    qs = {w: deque() for w in windows}
+    wc = {w: [[0] * 10 for _ in range(5)] for w in windows}
+    global_counts = [[0] * 10 for _ in range(5)]
+    transitions = [[[0] * 10 for _ in range(10)] for _ in range(5)]
+    prev_digits = None
+    prev_issue = None
+    vi = ti = 0
+
+    for idx, row in enumerate(rows):
+        issue, code = row["issue"], row["code"]
+        actual = [int(x) for x in code]
+        if idx >= train_end:
+            probs_by_pos = []
+            for pos in range(5):
+                p100 = _normalise(wc[100][pos])
+                p500 = _normalise(wc[500][pos])
+                p2000 = _normalise(wc[2000][pos])
+                pg = _normalise(global_counts[pos])
+                if prev_digits is not None and prev_issue is not None and issue - prev_issue == 1:
+                    tr = transitions[pos][prev_digits[pos]]
+                    denom = sum(tr) + 3.0
+                    pm = [(tr[d] + 3.0 * p500[d]) / denom for d in range(10)]
+                else:
+                    pm = p500
+                probs_by_pos.append([p100, p500, p2000, pg, pm])
+            if idx < val_end:
+                for pos in range(5):
+                    val_actual[vi, pos, :] = [m[actual[pos]] for m in probs_by_pos[pos]]
+                vi += 1
+            else:
+                test_probs[ti, :, :, :] = np.asarray(probs_by_pos, dtype=np.float32)
+                test_actual[ti, :] = actual
+                test_issues[ti] = issue
+                ti += 1
+
+        # Update memory only after the current draw's prediction has been recorded.
+        if prev_digits is not None and prev_issue is not None and issue - prev_issue == 1:
+            for pos in range(5): transitions[pos][prev_digits[pos]][actual[pos]] += 1
+        for pos, digit in enumerate(actual): global_counts[pos][digit] += 1
+        for w in windows:
+            q = qs[w]; c = wc[w]
+            q.append(actual)
+            for pos, digit in enumerate(actual): c[pos][digit] += 1
+            if len(q) > w:
+                old = q.popleft()
+                for pos, digit in enumerate(old): c[pos][digit] -= 1
+        prev_digits, prev_issue = actual, issue
+
+    weights = [fit_weights(val_actual[:, pos, :]) for pos in range(5)]
+    weights_np = np.asarray(weights, dtype=np.float64)
+    # Freeze validation-fitted weights; evaluate the final chronological holdout.
+    mix = np.einsum('pm,tpmd->tpd', weights_np, test_probs.astype(np.float64))
+    mix /= np.maximum(mix.sum(axis=2, keepdims=True), 1e-15)
+    baseline = test_probs[:, :, 0, :].astype(np.float64)
+    baseline /= np.maximum(baseline.sum(axis=2, keepdims=True), 1e-15)
+    actual_idx = test_actual[:, :, None]
+    mix_order = np.argsort(-mix, axis=2)
+    base_order = np.argsort(-baseline, axis=2)
+    totals, baseline_totals = {}, {}
+    for k in (1, 3, 4, 5, 6):
+        totals[k] = int(np.any(mix_order[:, :, :k] == actual_idx, axis=2).sum())
+        baseline_totals[k] = int(np.any(base_order[:, :, :k] == actual_idx, axis=2).sum())
+    rows_idx = np.arange(test_n)[:, None]
+    pos_idx = np.arange(5)[None, :]
+    chosen_p = np.maximum(mix[rows_idx, pos_idx, test_actual], 1e-15)
+    baseline_chosen_p = np.maximum(baseline[rows_idx, pos_idx, test_actual], 1e-15)
+    logloss = float(-np.log(chosen_p).mean())
+    baseline_logloss = float(-np.log(baseline_chosen_p).mean())
+    onehot = np.zeros_like(mix)
+    onehot[rows_idx, pos_idx, test_actual] = 1.0
+    brier = float(((mix - onehot) ** 2).sum(axis=2).mean())
+    hit5 = np.any(mix_order[:, :, :5] == actual_idx, axis=2)
+    max_streaks, misses_by_pos = [], []
+    for pos in range(5):
+        streak = longest = misses = 0
+        for hit in hit5[:, pos].tolist():
+            if hit: streak = 0
+            else:
+                misses += 1; streak += 1; longest = max(longest, streak)
+        max_streaks.append(longest); misses_by_pos.append(misses)
+    npos = test_n * 5
+    result = {
+        "system": APP_NAME,
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "dataset_rows": n,
+        "train_rows": train_end,
+        "validation_rows": val_n,
+        "test_rows": test_n,
+        "train_end_issue": rows[train_end - 1]["issue"],
+        "validation_end_issue": rows[val_end - 1]["issue"],
+        "test_start_issue": int(test_issues[0]),
+        "test_end_issue": int(test_issues[-1]),
+        "model_names": model_names,
+        "validation_weights_by_position": {"万": weights[0], "千": weights[1], "百": weights[2], "十": weights[3], "个": weights[4]},
+        "test_metrics": {
+            "adaptive_ensemble": {
+                "top1": totals[1] / npos, "top3": totals[3] / npos,
+                "top4": totals[4] / npos, "top5": totals[5] / npos,
+                "top6": totals[6] / npos, "logloss": logloss,
+                "brier": brier,
+                "longest_consecutive_top5_misses_by_position": max_streaks,
+                "top5_misses_by_position": misses_by_pos,
+                "top5_hit_rate_by_position": {"万": 1.0 - misses_by_pos[0] / test_n,
+                    "千": 1.0 - misses_by_pos[1] / test_n,
+                    "百": 1.0 - misses_by_pos[2] / test_n,
+                    "十": 1.0 - misses_by_pos[3] / test_n,
+                    "个": 1.0 - misses_by_pos[4] / test_n},
+            },
+            "freq100_reference": {
+                "top1": baseline_totals[1] / npos, "top3": baseline_totals[3] / npos,
+                "top4": baseline_totals[4] / npos, "top5": baseline_totals[5] / npos,
+                "top6": baseline_totals[6] / npos, "logloss": baseline_logloss,
+            },
+            "random_reference_top5": 0.5,
+            "random_reference_top6": 0.6,
+        },
+        "notes": [
+            "所有测试预测均在读取对应目标期开奖号码前生成。",
+            "验证段用于拟合模型混合权重；测试段不参与权重选择。",
+            "五个位置分别学习和推荐；本次报告只公布汇总指标，不输出预测号码。",
+            "本轮为本地历史数据的第一轮基线训练，不保证未来开奖可预测。",
+        ],
+    }
+    report_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    return result
+
+
+
+def load_database_rows(db_path: Path):
+    con = sqlite3.connect(str(db_path))
+    cur = con.cursor()
+    data = cur.execute("SELECT issue, draw_time, code, source FROM draws ORDER BY issue").fetchall()
+    con.close()
+    return [{"issue": int(x[0]), "draw_time": x[1] or "", "code": x[2], "source": x[3]} for x in data]
+
+
+def predict_and_snapshot(db_path: Path, report_path: Path):
+    con = sqlite3.connect(str(db_path))
+    row = con.execute("SELECT report_json FROM model_runs ORDER BY run_id DESC LIMIT 1").fetchone()
+    if not row:
+        con.close(); raise RuntimeError("请先运行训练，尚无已验证模型权重。")
+    report = json.loads(row[0])
+    wmap = report["validation_weights_by_position"]
+    pos_names = ["万", "千", "百", "十", "个"]
+    weights = [wmap[p] for p in pos_names]
+    rows = con.execute("SELECT issue, code FROM draws ORDER BY issue").fetchall()
+    if len(rows) < 2001:
+        con.close(); raise RuntimeError("历史数据不足2001期。")
+    recent = rows[-2000:]
+    all_counts = [[0] * 10 for _ in range(5)]
+    win_counts = {w: [[0] * 10 for _ in range(5)] for w in (100, 500, 2000)}
+    trans = [[[0] * 10 for _ in range(10)] for _ in range(5)]
+    for _, code in rows:
+        for p, ch in enumerate(code): all_counts[p][int(ch)] += 1
+    for w in (100, 500, 2000):
+        for _, code in rows[-w:]:
+            for p, ch in enumerate(code): win_counts[w][p][int(ch)] += 1
+    for (issue_a, code_a), (issue_b, code_b) in zip(rows, rows[1:]):
+        if int(issue_b) - int(issue_a) == 1:
+            for p in range(5): trans[p][int(code_a[p])][int(code_b[p])] += 1
+    anchor_issue, anchor_code = rows[-1]
+    distributions = []
+    groups = []
+    for p in range(5):
+        p100 = _normalise(win_counts[100][p]); p500 = _normalise(win_counts[500][p])
+        p2000 = _normalise(win_counts[2000][p]); pg = _normalise(all_counts[p])
+        tr = trans[p][int(anchor_code[p])]
+        if len(rows) > 1 and int(anchor_issue) - int(rows[-2][0]) == 1:
+            den = sum(tr) + 3.0
+            pm = [(tr[d] + 3.0 * p500[d]) / den for d in range(10)]
+        else: pm = p500
+        models = [p100, p500, p2000, pg, pm]
+        mix = [sum(weights[p][m] * models[m][d] for m in range(5)) for d in range(10)]
+        sm = sum(mix); mix = [x / sm for x in mix]
+        order = sorted(range(10), key=lambda d: mix[d], reverse=True)
+        groups.append("".join(str(d) for d in order[:5]))
+        distributions.append(mix)
+    payload = {"positions": pos_names, "five_digit_groups": groups,
+               "probabilities": distributions, "weight_source": "last_validation_run"}
+    created = datetime.now().isoformat(timespec="seconds")
+    cur = con.cursor()
+    cur.execute("INSERT INTO predictions(anchor_issue,target_issue,created_at,model_version,payload_json,settled) VALUES(?,?,?,?,?,0)",
+                (int(anchor_issue), int(anchor_issue) + 1, created, "AU5_300K_v1", json.dumps(payload)))
+    pred_id = cur.lastrowid
+    con.commit(); con.close()
+    print("已保存预测快照 ID:", pred_id, "锚定期号:", anchor_issue, "目标期号:", int(anchor_issue) + 1)
+    for name, group in zip(pos_names, groups): print(name + "位五码:", group)
+    return pred_id
+
+
+def settle_draw(db_path: Path, issue: int, code: str, draw_time: str = ""):
+    if not _valid_code(code): raise ValueError("开奖号码必须恰好为5位数字，前导零必须保留")
+    con = sqlite3.connect(str(db_path)); cur = con.cursor()
+    old = cur.execute("SELECT code FROM draws WHERE issue=?", (issue,)).fetchone()
+    if old and old[0] != code:
+        con.close(); raise ValueError("该期号已存在不同开奖号码，拒绝覆盖历史记录")
+    if not old:
+        cur.execute("INSERT INTO draws VALUES(?,?,?,?,?,?,?,?,?)",
+                    (issue, draw_time or datetime.now().isoformat(timespec="seconds"), code,
+                     *[int(x) for x in code], "manual"))
+    pred = cur.execute("SELECT prediction_id, payload_json FROM predictions WHERE target_issue=? AND settled=0 ORDER BY prediction_id DESC LIMIT 1", (issue,)).fetchone()
+    if not pred:
+        con.commit(); con.close(); print("开奖号码已入库；没有找到该期对应的未结算预测快照。")
+        return
+    pred_id, raw = pred; payload = json.loads(raw); groups = payload["five_digit_groups"]
+    pos_names = ["万", "千", "百", "十", "个"]
+    for pos in range(5):
+        actual = int(code[pos]); hit = int(str(actual) in groups[pos])
+        prev = cur.execute("SELECT miss_streak FROM feedback WHERE position=? ORDER BY issue DESC LIMIT 1", (pos,)).fetchone()
+        streak = 0 if hit else ((prev[0] if prev else 0) + 1)
+        cur.execute("INSERT OR REPLACE INTO feedback VALUES(?,?,?,?,?,?)",
+                    (issue, pos, actual, hit, streak, "AU5_300K_v1"))
+    cur.execute("UPDATE predictions SET settled=1 WHERE prediction_id=?", (pred_id,))
+    con.commit(); con.close()
+    print("已结算预测快照:", pred_id, "期号:", issue)
+    print("各位置命中状态(万千百十个):", [int(str(int(code[p])) in groups[p]) for p in range(5)])
+
+
+def main():
+    parser = argparse.ArgumentParser(description="AU5 300K local learning system")
+    parser.add_argument("--data-dir", default=str(DEFAULT_DIR), help="包含历史文件的目录")
+    parser.add_argument("--db", default=DB_NAME, help="SQLite数据库文件名")
+    parser.add_argument("--report", default=REPORT_NAME, help="训练报告文件名")
+    parser.add_argument("--rebuild", action="store_true", help="明确要求重建数据库（会清除旧预测/反馈）")
+    parser.add_argument("--predict", action="store_true", help="用最新模型生成并保存下一期五组五码快照")
+    parser.add_argument("--settle", nargs=2, metavar=("ISSUE", "CODE"), help="结算已开奖期号和五位号码")
+    args = parser.parse_args()
+    # Pyto's Run button normally supplies no command-line arguments.
+    if len(sys.argv) == 1:
+        if PYTO_ACTION == "predict": args.predict = True
+        elif PYTO_ACTION == "settle" and PYTO_SETTLE_ISSUE and PYTO_SETTLE_CODE:
+            args.settle = [PYTO_SETTLE_ISSUE, PYTO_SETTLE_CODE]
+    base = Path(args.data_dir).expanduser()
+    db_path = base / args.db
+    report_path = base / args.report
+
+    if args.predict:
+        predict_and_snapshot(db_path, report_path)
+        return
+    if args.settle:
+        settle_draw(db_path, int(args.settle[0]), args.settle[1])
+        rows = load_database_rows(db_path)
+        result = run_walkforward(rows, report_path)
+        con = sqlite3.connect(str(db_path))
+        con.execute("INSERT INTO model_runs(created_at,dataset_rows,train_end_issue,validation_end_issue,test_start_issue,test_end_issue,report_json) VALUES(?,?,?,?,?,?,?)",
+                    (datetime.now().isoformat(timespec="seconds"), len(rows), result["train_end_issue"],
+                     result["validation_end_issue"], result["test_start_issue"], result["test_end_issue"],
+                     json.dumps(result, ensure_ascii=False)))
+        con.commit(); con.close()
+        print("结算后已完成全历史滚动再训练。")
+        return
+
+    rows, source_counts, invalid, conflicts = load_sources(base)
+    if not rows and not db_path.exists():
+        raise SystemExit("没有找到可用历史数据。请将历史文件放入Documents目录。")
+    audit = create_database(db_path, rows, source_counts, invalid, conflicts, rebuild=args.rebuild)
+    db_rows = load_database_rows(db_path)
+    result = run_walkforward(db_rows, report_path)
+    result["data_audit"] = audit
+    report_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    con = sqlite3.connect(str(db_path))
+    con.execute("INSERT INTO model_runs(created_at,dataset_rows,train_end_issue,validation_end_issue,test_start_issue,test_end_issue,report_json) VALUES(?,?,?,?,?,?,?)",
+                (datetime.now().isoformat(timespec="seconds"), len(db_rows), result["train_end_issue"],
+                 result["validation_end_issue"], result["test_start_issue"], result["test_end_issue"],
+                 json.dumps(result, ensure_ascii=False)))
+    con.commit(); con.close()
+    print("AU5本地学习任务完成")
+    print("数据库:", db_path)
+    print("报告:", report_path)
+    print("有效唯一记录:", audit["unique_rows"])
+    print("期号范围:", audit["first_issue"], "至", audit["last_issue"])
+    print("无效记录:", audit["invalid_rows"], "冲突重复期号:", len(audit["conflicting_duplicate_issues"]))
+    print("历史缺口数:", len(audit["issue_gaps"]))
+    print("训练/验证/测试:", result["train_rows"], result["validation_rows"], result["test_rows"])
+    print("自适应混合Top5:", round(result["test_metrics"]["adaptive_ensemble"]["top5"] * 100, 3), "%")
+    print("Freq100参考Top5:", round(result["test_metrics"]["freq100_reference"]["top5"] * 100, 3), "%")
+    print("最长连续五码未命中(万千百十个):", result["test_metrics"]["adaptive_ensemble"]["longest_consecutive_top5_misses_by_position"])
+
+if __name__ == "__main__":
+    main()
