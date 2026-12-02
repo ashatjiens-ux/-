@@ -87,9 +87,16 @@ def _add_row(by_issue, source_counts, invalid, conflicts, filename, line_no,
         by_issue[rec["issue"]] = rec
     else:
         if old["code"] != code:
-            conflicts.append({"issue": rec["issue"], "old_code": old["code"],
-                              "new_code": code, "old_source": old["source"],
-                              "new_source": source})
+            # One consolidated conflict entry per issue, even if several files
+            # repeat the same disagreement during source loading.
+            existing_conflict = next((x for x in conflicts if x.get("issue") == rec["issue"]), None)
+            if existing_conflict is None:
+                conflicts.append({"issue": rec["issue"], "old_code": old["code"],
+                                  "new_code": code, "old_source": old["source"],
+                                  "new_source": source, "resolution": "source_priority"})
+            else:
+                existing_conflict["new_code"] = code
+                existing_conflict["new_source"] = source
         if priorities[source] > priorities[old["source"]]:
             rec["draw_time"] = draw_time or old.get("draw_time", "")
             by_issue[rec["issue"]] = rec
