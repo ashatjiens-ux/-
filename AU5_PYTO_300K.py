@@ -457,7 +457,7 @@ def settle_draw(db_path: Path, issue: int, code: str, draw_time: str = ""):
 
 
 def resolve_data_dir(requested: str = "") -> Path:
-    """Prefer the existing 300K database in Pyto Documents."""
+    """Choose a database deterministically: configured name first, then newest valid DB."""
     if requested:
         return Path(requested).expanduser()
     candidates = []
@@ -465,29 +465,47 @@ def resolve_data_dir(requested: str = "") -> Path:
         p = p.expanduser()
         if p not in candidates:
             candidates.append(p)
-    for p in candidates:
-        db_files = []
-        preferred = p / DB_NAME
-        if preferred.exists():
-            db_files.append(preferred)
-        db_files.extend(x for x in p.glob("*.sqlite3") if x not in db_files)
-        for db in db_files:
+
+    discovered = []
+    for directory_index, directory in enumerate(candidates):
+        preferred = directory / DB_NAME
+        paths = []
+        if preferred.is_file():
+            paths.append(preferred)
+        try:
+            paths.extend(x for x in directory.glob("*.sqlite3")
+                         if x.is_file() and x not in paths)
+        except OSError:
+            pass
+        for db in paths:
             try:
-                con = sqlite3.connect(str(db))
-                row = con.execute("SELECT COUNT(*) FROM draws").fetchone()
+                stat = db.stat()
+                discovered.append((db.name == DB_NAME, stat.st_mtime_ns,
+                                   -directory_index, str(db), db))
+            except OSError:
+                continue
+
+    # Configured database name wins. Otherwise choose newest; path is a stable tie-breaker.
+    discovered.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+    for _is_preferred, _mtime, _dir_order, _path_key, db in discovered:
+        con = None
+        try:
+            con = sqlite3.connect(str(db))
+            row = con.execute("SELECT COUNT(*) FROM draws").fetchone()
+            if row and row[0] >= 10000:
+                globals()["DB_NAME"] = db.name
+                print("已确定选择历史数据库：", db, "有效期数：", row[0])
+                return db.parent
+        except (sqlite3.Error, OSError):
+            pass
+        finally:
+            if con is not None:
                 con.close()
-                if row and row[0] >= 10000:
-                    globals()["DB_NAME"] = db.name
-                    print("已找到现有历史数据库：", db, "有效期数：", row[0])
-                    return p
-            except Exception:
-                pass
+
     for p in candidates:
         if any((p / name).exists() for name, _ in SOURCE_FILES):
             return p
     return DEFAULT_DIR
-
-
 
 
 # ---------------- LIVE API68 MODE ----------------
@@ -596,7 +614,8 @@ def _live_walkforward_audit(rows, max_tests=800):
     if len(rows) < 25:
         return {"tests": 0, "all_five_hits": 0, "all_five_hit_rate": None, "position_top5_hit_rates": []}
 
-    first = max(20, len(rows) - max_tests - 1)
+    # range(first, len(rows)) must contain no more than max_tests targets.
+    first = max(20, len(rows) - max_tests)
     decay = math.exp(-1.0 / 180.0)
     freq_counts = [[0.0] * 10 for _ in range(5)]
     transition_counts = [[[0.0] * 10 for _ in range(10)] for _ in range(5)]
@@ -676,8 +695,10 @@ def _live_walkforward_audit(rows, max_tests=800):
                 transition_counts[p][prev_digit][next_digit] += 1.0
                 bucket[p][next_digit] += 1.0
         for p, ch in enumerate(actual):
-            for d in range(10): freq_counts[p][d] *= decay
-            freq_counts[p][int(ch)] += 1.0
+            counts = freq_counts[p]
+            for d in range(10):
+                counts[d] *= decay
+            counts[int(ch)] += 1.0
 
     return {"tests": tests, "all_five_hits": all_five,
             "all_five_hit_rate": all_five / tests if tests else None,
