@@ -453,13 +453,18 @@ def resolve_data_dir(requested: str = "") -> Path:
         if p not in candidates:
             candidates.append(p)
     for p in candidates:
-        db = p / DB_NAME
-        if db.exists():
+        db_files = []
+        preferred = p / DB_NAME
+        if preferred.exists():
+            db_files.append(preferred)
+        db_files.extend(x for x in p.glob("*.sqlite3") if x not in db_files)
+        for db in db_files:
             try:
                 con = sqlite3.connect(str(db))
                 row = con.execute("SELECT COUNT(*) FROM draws").fetchone()
                 con.close()
                 if row and row[0] >= 10000:
+                    globals()["DB_NAME"] = db.name
                     print("已找到现有历史数据库：", db, "有效期数：", row[0])
                     return p
             except Exception:
