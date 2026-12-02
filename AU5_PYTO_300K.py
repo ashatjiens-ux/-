@@ -528,33 +528,56 @@ def _history_records(obj, out):
         for v in obj: _history_records(v, out)
 
 def _live_score(rows):
-    # Recency-weighted frequency + conditional one-step transition.
-    # This ranks candidates; it cannot guarantee future outcomes.
+    """Score each position using recency, same-position transitions, and whole-draw context."""
     pos_names = ["万", "千", "百", "十", "个"]
     groups, details = [], []
+    last_code = rows[-1]["code"]
     for p in range(5):
         counts = [0.0] * 10
         for age, row in enumerate(reversed(rows)):
-            weight = math.exp(-age / 180.0)
-            counts[int(row["code"][p])] += weight
+            counts[int(row["code"][p])] += math.exp(-age / 180.0)
         total = sum(counts) + 10.0
         freq = [(x + 1.0) / total for x in counts]
-        trans = [0.0] * 10
-        last_digit = int(rows[-1]["code"][p])
-        for a, b in zip(rows, rows[1:]):
-            if int(a["issue"]) + 1 == int(b["issue"]) and int(a["code"][p]) == last_digit:
-                trans[int(b["code"][p])] += 1.0
-        ttotal = sum(trans)
-        if ttotal:
-            trans_prob = [(trans[d] + 3.0 * freq[d]) / (ttotal + 3.0) for d in range(10)]
-            mix = [0.65 * freq[d] + 0.35 * trans_prob[d] for d in range(10)]
-        else:
-            mix = freq
+        same_pos, context = [0.0] * 10, [0.0] * 10
+        for i in range(len(rows) - 1):
+            a, b = rows[i], rows[i + 1]
+            if int(a["issue"]) + 1 != int(b["issue"]):
+                continue
+            if a["code"][p] == last_code[p]:
+                same_pos[int(b["code"][p])] += 1.0
+            distance = sum(x != y for x, y in zip(a["code"], last_code))
+            if distance == 0:
+                context[int(b["code"][p])] += 1.0
+            elif distance == 1:
+                context[int(b["code"][p])] += 0.25
+        st, ct = sum(same_pos), sum(context)
+        same_prob = [(same_pos[d] + 3.0 * freq[d]) / (st + 3.0) for d in range(10)] if st else freq
+        context_prob = [(context[d] + 5.0 * freq[d]) / (ct + 5.0) for d in range(10)] if ct else freq
+        mix = [0.50 * freq[d] + 0.30 * same_prob[d] + 0.20 * context_prob[d] for d in range(10)]
         order = sorted(range(10), key=lambda d: (-mix[d], d))
-        group = "".join(str(d) for d in order[:5])
-        groups.append(group)
+        groups.append("".join(str(d) for d in order[:5]))
         details.append([round(mix[d], 6) for d in range(10)])
     return pos_names, groups, details
+
+def _live_walkforward_audit(rows, max_tests=300):
+    """Each historical prediction uses only draws strictly before its target."""
+    if len(rows) < 25:
+        return {"tests": 0, "all_five_hits": 0, "all_five_hit_rate": None, "position_top5_hit_rates": []}
+    first = max(20, len(rows) - max_tests - 1)
+    tests, all_five, pos_hits = 0, 0, [0] * 5
+    for target_idx in range(first, len(rows)):
+        _, groups, _ = _live_score(rows[:target_idx])
+        actual = rows[target_idx]["code"]
+        hits = [actual[p] in groups[p] for p in range(5)]
+        tests += 1
+        all_five += int(all(hits))
+        for p, hit in enumerate(hits):
+            pos_hits[p] += int(hit)
+    return {"tests": tests, "all_five_hits": all_five,
+            "all_five_hit_rate": all_five / tests if tests else None,
+            "position_top5_hit_rates": [x / tests for x in pos_hits] if tests else [],
+            "method": "chronological walk-forward; target draw excluded"}
+
 
 def live_api68_run(base):
     from urllib.parse import urlencode
@@ -610,6 +633,7 @@ def live_api68_run(base):
     if len(rows) < 20:
         raise RuntimeError("实时历史只有 " + str(len(rows)) + " 期连续有效数据（至少需要20期）；已停止输出号码，避免伪造走势。")
     hist_path.write_text(json.dumps(rows[-3000:], ensure_ascii=False, indent=2), encoding="utf-8")
+    audit = _live_walkforward_audit(rows)
     names, groups, probs = _live_score(rows)
     next_issue_raw = data.get("drawIssue")
     target_issue = int(next_issue_raw) if str(next_issue_raw or "").isdigit() else int(latest_issue) + 1
@@ -626,6 +650,7 @@ def live_api68_run(base):
         "positions": names,
         "five_digit_groups": groups,
         "probabilities": probs,
+        "walkforward_audit": audit,
     }
     log = base / LIVE_PREDICTIONS_FILE
     with log.open("a", encoding="utf-8") as f:
@@ -636,7 +661,11 @@ def live_api68_run(base):
     print("连续有效历史：", len(rows), "期 | API给出的下一目标期号：", target_issue)
     for name, group in zip(names, groups):
         print(name + "位五码：" + group)
-    print("\n说明：按近期开奖加权频率与同位置一步转移排序；仅为概率候选，不保证命中。")
+    print("\n近期开奖严格滚动回测：", audit["tests"], "期")
+    if audit["tests"]:
+        print("五位置同时命中：", audit["all_five_hits"], "/", audit["tests"], "=", round(audit["all_five_hit_rate"] * 100, 2), "%")
+        print("万千百十个各自Top5命中率：", [round(x * 100, 2) for x in audit["position_top5_hit_rates"]], "%")
+    print("说明：加入整组上一期开奖状态的相似转移信息；仅为概率候选，不保证命中。")
     print("本轮记录已保存：", log)
     print("历史缓存：", hist_path)
 
