@@ -475,6 +475,175 @@ def resolve_data_dir(requested: str = "") -> Path:
     return DEFAULT_DIR
 
 
+
+
+# ---------------- LIVE API68 MODE ----------------
+LIVE_CURRENT_URL = "https://api.api68.com/CQShiCai/getBaseCQShiCai.do?lotCode=10010"
+LIVE_HISTORY_URL = "https://api.api68.com/CQShiCai/getBaseCQShiCaiList.do"
+LIVE_HISTORY_FILE = "au5_live_history.json"
+LIVE_PREDICTIONS_FILE = "au5_live_predictions.jsonl"
+
+def _http_json(url):
+    import urllib.request
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 AU5-Pyto-Live/2.0",
+        "Accept": "application/json,text/plain,*/*",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+    })
+    with urllib.request.urlopen(req, timeout=18) as resp:
+        raw = resp.read()
+        data = json.loads(raw.decode("utf-8-sig"))
+        return data, resp.headers.get("Date", ""), len(raw)
+
+def _find_current(obj):
+    if isinstance(obj, dict):
+        if obj.get("preDrawIssue") and obj.get("preDrawCode"):
+            return obj
+        for v in obj.values():
+            got = _find_current(v)
+            if got: return got
+    elif isinstance(obj, list):
+        for v in obj:
+            got = _find_current(v)
+            if got: return got
+    return None
+
+def _history_records(obj, out):
+    if isinstance(obj, dict):
+        issue = None
+        code = None
+        for k in ("issue", "drawIssue", "preDrawIssue", "expect", "period", "qihao"):
+            if obj.get(k) is not None:
+                issue = str(obj.get(k)).strip()
+                break
+        for k in ("code", "drawCode", "preDrawCode", "openCode", "number", "开奖号码"):
+            if obj.get(k) is not None:
+                val = obj.get(k)
+                if isinstance(val, (list, tuple)): val = "".join(str(x) for x in val)
+                code = str(val).replace(",", "").replace(" ", "").strip()
+                break
+        if issue and issue.isdigit() and code and len(code) == 5 and code.isdigit():
+            out[int(issue)] = {"issue": int(issue), "code": code,
+                               "draw_time": str(obj.get("drawTime") or obj.get("draw_time") or obj.get("time") or "")}
+        for v in obj.values():
+            if isinstance(v, (dict, list)): _history_records(v, out)
+    elif isinstance(obj, list):
+        for v in obj: _history_records(v, out)
+
+def _live_score(rows):
+    # Recency-weighted frequency + conditional one-step transition.
+    # This ranks candidates; it cannot guarantee future outcomes.
+    pos_names = ["万", "千", "百", "十", "个"]
+    groups, details = [], []
+    for p in range(5):
+        counts = [0.0] * 10
+        for age, row in enumerate(reversed(rows)):
+            weight = math.exp(-age / 180.0)
+            counts[int(row["code"][p])] += weight
+        total = sum(counts) + 10.0
+        freq = [(x + 1.0) / total for x in counts]
+        trans = [0.0] * 10
+        last_digit = int(rows[-1]["code"][p])
+        for a, b in zip(rows, rows[1:]):
+            if int(a["issue"]) + 1 == int(b["issue"]) and int(a["code"][p]) == last_digit:
+                trans[int(b["code"][p])] += 1.0
+        ttotal = sum(trans)
+        if ttotal:
+            trans_prob = [(trans[d] + 3.0 * freq[d]) / (ttotal + 3.0) for d in range(10)]
+            mix = [0.65 * freq[d] + 0.35 * trans_prob[d] for d in range(10)]
+        else:
+            mix = freq
+        order = sorted(range(10), key=lambda d: (-mix[d], d))
+        group = "".join(str(d) for d in order[:5])
+        groups.append(group)
+        details.append([round(mix[d], 6) for d in range(10)])
+    return pos_names, groups, details
+
+def live_api68_run(base):
+    from urllib.parse import urlencode
+    from datetime import timedelta
+    print("AU5 实时推荐模式：正在连接 API68……")
+    current, http_date, size = _http_json(LIVE_CURRENT_URL)
+    if current.get("errorCode") not in (0, "0", None):
+        raise RuntimeError("API68当前开奖接口返回错误：" + str(current.get("message")))
+    data = _find_current(current)
+    if not data:
+        raise RuntimeError("API68响应中没有 preDrawIssue/preDrawCode，拒绝使用不完整数据。")
+    latest_issue = str(data["preDrawIssue"]).strip()
+    latest_code = str(data["preDrawCode"]).replace(",", "").replace(" ", "").strip()
+    latest_time = str(data.get("preDrawTime") or "")
+    if not latest_issue.isdigit() or len(latest_code) != 5 or not latest_code.isdigit():
+        raise RuntimeError("API68最新已开奖记录格式无效，已停止推荐。")
+    # Require a recent server timestamp; never treat an old cache/search snapshot as live.
+    server_time = str(data.get("serverTime") or "")
+    if server_time:
+        try:
+            age = (datetime.now() - datetime.strptime(server_time, "%Y-%m-%d %H:%M:%S")).total_seconds()
+            if age < -300 or age > 900:
+                raise RuntimeError("API68 serverTime 已过期或时钟异常（" + server_time + "），不生成推荐。")
+        except ValueError:
+            raise RuntimeError("API68 serverTime 格式无法验证，不生成推荐。")
+    history = {}
+    hist_path = base / LIVE_HISTORY_FILE
+    if hist_path.exists():
+        try:
+            for r in json.loads(hist_path.read_text(encoding="utf-8")):
+                if str(r.get("issue", "")).isdigit() and _valid_code(str(r.get("code", ""))):
+                    history[int(r["issue"])] = r
+        except Exception:
+            print("提示：本地实时缓存无法读取，将重新建立。")
+    # Query both today and yesterday to cover day rollover.
+    today = datetime.now().date()
+    for day in (today - timedelta(days=1), today):
+        url = LIVE_HISTORY_URL + "?" + urlencode({"lotCode": "10010", "date": day.isoformat()})
+        try:
+            hist_json, _, _ = _http_json(url)
+            _history_records(hist_json, history)
+        except Exception as e:
+            print("历史接口暂不可用（" + day.isoformat() + "）：" + str(e))
+    history[int(latest_issue)] = {"issue": int(latest_issue), "code": latest_code, "draw_time": latest_time}
+    rows = [history[k] for k in sorted(history)]
+    # Keep only contiguous latest segment; do not train across issue gaps.
+    if rows:
+        end = len(rows)
+        start = end - 1
+        while start > 0 and int(rows[start]["issue"]) - int(rows[start-1]["issue"]) == 1:
+            start -= 1
+        rows = rows[start:]
+    if len(rows) < 20:
+        raise RuntimeError("实时历史只有 " + str(len(rows)) + " 期连续有效数据（至少需要20期）；已停止输出号码，避免伪造走势。")
+    hist_path.write_text(json.dumps(rows[-3000:], ensure_ascii=False, indent=2), encoding="utf-8")
+    names, groups, probs = _live_score(rows)
+    target_issue = int(latest_issue) + 1
+    payload = {
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "source": "API68 live current + history",
+        "server_time": server_time,
+        "http_date": http_date,
+        "anchor_issue": int(latest_issue),
+        "anchor_code": latest_code,
+        "anchor_draw_time": latest_time,
+        "target_issue": target_issue,
+        "continuous_history_rows": len(rows),
+        "positions": names,
+        "five_digit_groups": groups,
+        "probabilities": probs,
+    }
+    log = base / LIVE_PREDICTIONS_FILE
+    with log.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    print("\n澳洲幸运5｜最新数据驱动的下一期五码推荐")
+    print("数据源：API68 | 最新已开奖期号：", latest_issue, "| 开奖号：", latest_code)
+    print("开奖时间：", latest_time, "| API服务器时间：", server_time or "未提供")
+    print("连续有效历史：", len(rows), "期 | 下一目标期号：", target_issue)
+    for name, group in zip(names, groups):
+        print(name + "位五码：" + group)
+    print("\n说明：按近期开奖加权频率与同位置一步转移排序；仅为概率候选，不保证命中。")
+    print("本轮记录已保存：", log)
+    print("历史缓存：", hist_path)
+
+
 def main():
     parser = argparse.ArgumentParser(description="AU5 300K local learning system")
     parser.add_argument("--data-dir", default="", help="可选：历史数据库/文件目录；默认自动查找Pyto Documents")
@@ -486,6 +655,8 @@ def main():
     args = parser.parse_args()
     # Pyto's Run button normally supplies no command-line arguments.
     if len(sys.argv) == 1:
+        live_api68_run(resolve_data_dir(args.data_dir))
+        return
         if PYTO_ACTION == "predict": args.predict = True
         elif PYTO_ACTION == "settle" and PYTO_SETTLE_ISSUE and PYTO_SETTLE_CODE:
             args.settle = [PYTO_SETTLE_ISSUE, PYTO_SETTLE_CODE]
