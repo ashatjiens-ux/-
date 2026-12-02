@@ -24,8 +24,8 @@ DEFAULT_DIR = Path(__file__).resolve().parent
 PYTO_ACTION = "train"  # train / predict / settle
 PYTO_SETTLE_ISSUE = ""
 PYTO_SETTLE_CODE = ""
-DB_NAME = "au5_learning.sqlite3"
-REPORT_NAME = "au5_initial_learning_report.json"
+DB_NAME = "au5_300k_history.sqlite3"
+REPORT_NAME = "au5_300k_learning_report.json"
 
 # Source priority: API68 verified > recent CSV > full historical TXT.
 SOURCE_FILES = [
@@ -443,9 +443,36 @@ def settle_draw(db_path: Path, issue: int, code: str, draw_time: str = ""):
     print("各位置命中状态(万千百十个):", [int(str(int(code[p])) in groups[p]) for p in range(5)])
 
 
+def resolve_data_dir(requested: str = "") -> Path:
+    """Prefer the existing 300K database in Pyto Documents."""
+    if requested:
+        return Path(requested).expanduser()
+    candidates = []
+    for p in (DEFAULT_DIR, Path.home() / "Documents", Path.cwd()):
+        p = p.expanduser()
+        if p not in candidates:
+            candidates.append(p)
+    for p in candidates:
+        db = p / DB_NAME
+        if db.exists():
+            try:
+                con = sqlite3.connect(str(db))
+                row = con.execute("SELECT COUNT(*) FROM draws").fetchone()
+                con.close()
+                if row and row[0] >= 10000:
+                    print("已找到现有历史数据库：", db, "有效期数：", row[0])
+                    return p
+            except Exception:
+                pass
+    for p in candidates:
+        if any((p / name).exists() for name, _ in SOURCE_FILES):
+            return p
+    return DEFAULT_DIR
+
+
 def main():
     parser = argparse.ArgumentParser(description="AU5 300K local learning system")
-    parser.add_argument("--data-dir", default=str(DEFAULT_DIR), help="包含历史文件的目录")
+    parser.add_argument("--data-dir", default="", help="可选：历史数据库/文件目录；默认自动查找Pyto Documents")
     parser.add_argument("--db", default=DB_NAME, help="SQLite数据库文件名")
     parser.add_argument("--report", default=REPORT_NAME, help="训练报告文件名")
     parser.add_argument("--rebuild", action="store_true", help="明确要求重建数据库（会清除旧预测/反馈）")
@@ -457,7 +484,7 @@ def main():
         if PYTO_ACTION == "predict": args.predict = True
         elif PYTO_ACTION == "settle" and PYTO_SETTLE_ISSUE and PYTO_SETTLE_CODE:
             args.settle = [PYTO_SETTLE_ISSUE, PYTO_SETTLE_CODE]
-    base = Path(args.data_dir).expanduser()
+    base = resolve_data_dir(args.data_dir)
     db_path = base / args.db
     report_path = base / args.report
 
