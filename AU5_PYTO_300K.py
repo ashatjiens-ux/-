@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""AU5 300K local history learning system (Python 3.10+; NumPy required).
+"""AU5 live API68 next-draw recommender for Pyto (Python 3.10+, standard library).
 
-No network access. Five positions are modelled independently and all five
-position-specific five-digit groups are retained. Predictions are snapshotted
-before settlement; settlement is a separate operation.
-
-For Pyto: place this script and the source history files in ~/Documents, then
-run it. It will create au5_learning.sqlite3 and local audit/report files.
+Press Run: fetches current API68 result + recent history, then prints five
+position-specific five-digit groups. No local 300K database or NumPy required.
 """
 from __future__ import annotations
 import csv, json, os, sqlite3, sys, math, hashlib, argparse
@@ -615,7 +611,8 @@ def live_api68_run(base):
         raise RuntimeError("实时历史只有 " + str(len(rows)) + " 期连续有效数据（至少需要20期）；已停止输出号码，避免伪造走势。")
     hist_path.write_text(json.dumps(rows[-3000:], ensure_ascii=False, indent=2), encoding="utf-8")
     names, groups, probs = _live_score(rows)
-    target_issue = int(latest_issue) + 1
+    next_issue_raw = data.get("drawIssue")
+    target_issue = int(next_issue_raw) if str(next_issue_raw or "").isdigit() else int(latest_issue) + 1
     payload = {
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "source": "API68 live current + history",
@@ -636,7 +633,7 @@ def live_api68_run(base):
     print("\n澳洲幸运5｜最新数据驱动的下一期五码推荐")
     print("数据源：API68 | 最新已开奖期号：", latest_issue, "| 开奖号：", latest_code)
     print("开奖时间：", latest_time, "| API服务器时间：", server_time or "未提供")
-    print("连续有效历史：", len(rows), "期 | 下一目标期号：", target_issue)
+    print("连续有效历史：", len(rows), "期 | API给出的下一目标期号：", target_issue)
     for name, group in zip(names, groups):
         print(name + "位五码：" + group)
     print("\n说明：按近期开奖加权频率与同位置一步转移排序；仅为概率候选，不保证命中。")
