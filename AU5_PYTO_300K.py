@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""AU5 live API68 next-draw recommender for Pyto (Python 3.10+, standard library).
+"""AU5 API68 live recommender and optional local-history trainer for Pyto.
 
-Press Run: fetches current API68 result + recent history, then prints five
-position-specific five-digit groups. No local 300K database or NumPy required.
+Live mode uses the Python standard library. Local 300K walk-forward training
+requires at least 10,000 valid records and NumPy. Set PYTO_ACTION or use CLI flags.
 """
 from __future__ import annotations
 import csv, json, os, sqlite3, sys, math, hashlib, argparse
@@ -17,7 +17,7 @@ except Exception:
 
 APP_NAME = "AU5_300K"
 DEFAULT_DIR = Path(__file__).resolve().parent
-PYTO_ACTION = "train"  # train / predict / settle
+PYTO_ACTION = "live"  # live / train / predict / settle
 PYTO_SETTLE_ISSUE = ""
 PYTO_SETTLE_CODE = ""
 DB_NAME = "au5_300k_history.sqlite3"
@@ -91,7 +91,10 @@ def _add_row(by_issue, source_counts, invalid, conflicts, filename, line_no,
                               "new_code": code, "old_source": old["source"],
                               "new_source": source})
         if priorities[source] > priorities[old["source"]]:
+            rec["draw_time"] = draw_time or old.get("draw_time", "")
             by_issue[rec["issue"]] = rec
+        elif not old.get("draw_time") and draw_time:
+            old["draw_time"] = draw_time
 
 
 def create_database(db_path: Path, rows, source_counts, invalid, conflicts, rebuild=False):
@@ -133,11 +136,18 @@ def create_database(db_path: Path, rows, source_counts, invalid, conflicts, rebu
             cur.execute("INSERT INTO draws VALUES(?,?,?,?,?,?,?,?,?)",
                         (r["issue"], r["draw_time"], r["code"], *[int(x) for x in r["code"]], r["source"]))
         elif existing[0] != r["code"]:
-            conflicts.append({"issue": r["issue"], "old_code": existing[0], "new_code": r["code"],
-                              "old_source": existing[1], "new_source": r["source"]})
+            conflict = {"issue": r["issue"], "old_code": existing[0], "new_code": r["code"],
+                        "old_source": existing[1], "new_source": r["source"]}
+            if not any(x.get("issue") == r["issue"] for x in conflicts):
+                conflicts.append(conflict)
         elif priorities.get(r["source"], 0) > priorities.get(existing[1], 0):
+            old_time = cur.execute("SELECT draw_time FROM draws WHERE issue=?", (r["issue"],)).fetchone()[0]
             cur.execute("UPDATE draws SET draw_time=?, source=? WHERE issue=?",
-                        (r["draw_time"], r["source"], r["issue"]))
+                        (r["draw_time"] or old_time or "", r["source"], r["issue"]))
+        elif r.get("draw_time"):
+            old_time = cur.execute("SELECT draw_time FROM draws WHERE issue=?", (r["issue"],)).fetchone()[0]
+            if not old_time:
+                cur.execute("UPDATE draws SET draw_time=? WHERE issue=?", (r["draw_time"], r["issue"]))
     con.commit()
     # Integrity and chronology audit.
     db_rows = cur.execute("SELECT issue, draw_time, code FROM draws ORDER BY issue").fetchall()
@@ -493,39 +503,54 @@ def _http_json(url):
         return data, resp.headers.get("Date", ""), len(raw)
 
 def _find_current(obj):
-    if isinstance(obj, dict):
-        if obj.get("preDrawIssue") and obj.get("preDrawCode"):
-            return obj
-        for v in obj.values():
-            got = _find_current(v)
-            if got: return got
-    elif isinstance(obj, list):
-        for v in obj:
-            got = _find_current(v)
-            if got: return got
-    return None
+    """Choose the best valid current record; avoid returning a loose nested match."""
+    candidates = []
+    def walk(node, depth=0):
+        if isinstance(node, dict):
+            issue = str(node.get("preDrawIssue") or "").strip()
+            code = str(node.get("preDrawCode") or "").replace(",", "").replace(" ", "").strip()
+            if issue.isdigit() and _valid_code(code):
+                score = sum(bool(node.get(k)) for k in
+                            ("drawIssue", "drawTime", "preDrawTime", "serverTime", "lotName"))
+                candidates.append((score, -depth, node))
+            for key in ("result", "data", "list", "rows", "records", "current", "lottery"):
+                child = node.get(key)
+                if isinstance(child, (dict, list)): walk(child, depth + 1)
+        elif isinstance(node, list):
+            for child in node:
+                if isinstance(child, (dict, list)): walk(child, depth + 1)
+    walk(obj)
+    return max(candidates, key=lambda x: (x[0], x[1]))[2] if candidates else None
+
 
 def _history_records(obj, out):
+    """Parse record-like dictionaries only, following known API container keys."""
+    containers = {"result", "data", "list", "rows", "records", "history", "drawList", "historyList"}
     if isinstance(obj, dict):
-        issue = None
-        code = None
-        for k in ("issue", "drawIssue", "preDrawIssue", "expect", "period", "qihao"):
-            if obj.get(k) is not None:
-                issue = str(obj.get(k)).strip()
-                break
-        for k in ("code", "drawCode", "preDrawCode", "openCode", "number", "开奖号码"):
-            if obj.get(k) is not None:
-                val = obj.get(k)
-                if isinstance(val, (list, tuple)): val = "".join(str(x) for x in val)
-                code = str(val).replace(",", "").replace(" ", "").strip()
-                break
-        if issue and issue.isdigit() and code and len(code) == 5 and code.isdigit():
-            out[int(issue)] = {"issue": int(issue), "code": code,
-                               "draw_time": str(obj.get("drawTime") or obj.get("draw_time") or obj.get("time") or "")}
-        for v in obj.values():
-            if isinstance(v, (dict, list)): _history_records(v, out)
+        issue = next((str(obj[k]).strip() for k in
+                      ("issue", "drawIssue", "preDrawIssue", "expect", "period", "qihao")
+                      if obj.get(k) is not None), "")
+        val = next((obj[k] for k in
+                    ("code", "drawCode", "preDrawCode", "openCode", "number", "开奖号码")
+                    if obj.get(k) is not None), None)
+        if isinstance(val, (list, tuple)): val = "".join(str(x) for x in val)
+        code = str(val or "").replace(",", "").replace(" ", "").strip()
+        if issue.isdigit() and _valid_code(code):
+            key = int(issue)
+            incoming_time = str(obj.get("drawTime") or obj.get("draw_time") or obj.get("time") or "").strip()
+            old = out.get(key, {})
+            out[key] = {"issue": key, "code": code,
+                        "draw_time": incoming_time or old.get("draw_time", "")}
+        for key, child in obj.items():
+            if key in containers and isinstance(child, (dict, list)):
+                _history_records(child, out)
+            elif isinstance(child, list) and child and all(isinstance(x, dict) for x in child):
+                if any(any(k in x for k in ("issue", "drawIssue", "preDrawIssue", "expect")) for x in child):
+                    _history_records(child, out)
     elif isinstance(obj, list):
-        for v in obj: _history_records(v, out)
+        for child in obj:
+            if isinstance(child, dict):
+                _history_records(child, out)
 
 def _live_score(rows):
     """Score each position using recency, same-position transitions, and whole-draw context."""
@@ -603,15 +628,14 @@ def live_api68_run(base):
     latest_time = str(data.get("preDrawTime") or "")
     if not latest_issue.isdigit() or len(latest_code) != 5 or not latest_code.isdigit():
         raise RuntimeError("API68最新已开奖记录格式无效，已停止推荐。")
-    # Require a recent server timestamp; never treat an old cache/search snapshot as live.
+    # Do not compare a timezone-less API timestamp with the phone's local clock.
+    # Such a comparison can falsely fail across time zones or device clock drift.
     server_time = str(data.get("serverTime") or "")
     if server_time:
         try:
-            age = (datetime.now() - datetime.strptime(server_time, "%Y-%m-%d %H:%M:%S")).total_seconds()
-            if age < -300 or age > 900:
-                raise RuntimeError("API68 serverTime 已过期或时钟异常（" + server_time + "），不生成推荐。")
+            datetime.strptime(server_time, "%Y-%m-%d %H:%M:%S")
         except ValueError:
-            raise RuntimeError("API68 serverTime 格式无法验证，不生成推荐。")
+            raise RuntimeError("API68 serverTime 格式无效，不生成推荐。")
     history = {}
     hist_path = base / LIVE_HISTORY_FILE
     if hist_path.exists():
@@ -633,7 +657,10 @@ def live_api68_run(base):
             print("历史接口暂不可用（" + day.isoformat() + "）：" + str(e))
     history[int(latest_issue)] = {"issue": int(latest_issue), "code": latest_code, "draw_time": latest_time}
     rows = [history[k] for k in sorted(history)]
-    # Keep only contiguous latest segment; do not train across issue gaps.
+    # Save the full merged cache BEFORE selecting a contiguous calculation suffix.
+    hist_path.write_text(json.dumps([history[k] for k in sorted(history)],
+                                    ensure_ascii=False, indent=2), encoding="utf-8")
+    # Never train across issue gaps; use only the latest contiguous suffix in memory.
     if rows:
         end = len(rows)
         start = end - 1
@@ -642,7 +669,6 @@ def live_api68_run(base):
         rows = rows[start:]
     if len(rows) < 20:
         raise RuntimeError("实时历史只有 " + str(len(rows)) + " 期连续有效数据（至少需要20期）；已停止输出号码，避免伪造走势。")
-    hist_path.write_text(json.dumps(rows[-3000:], ensure_ascii=False, indent=2), encoding="utf-8")
     audit = _live_walkforward_audit(rows, max_tests=800)
     names, groups, probs = _live_score(rows)
     next_issue_raw = data.get("drawIssue")
@@ -663,8 +689,23 @@ def live_api68_run(base):
         "walkforward_audit": audit,
     }
     log = base / LIVE_PREDICTIONS_FILE
-    with log.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    # Idempotency: never append a second snapshot for the same anchor/target pair.
+    duplicate = False
+    if log.exists():
+        with log.open("r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    old = json.loads(line)
+                    if (old.get("anchor_issue"), old.get("target_issue")) == (payload["anchor_issue"], payload["target_issue"]):
+                        duplicate = True
+                        break
+                except Exception:
+                    continue
+    if not duplicate:
+        with log.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    else:
+        print("相同期号预测快照已存在，本次不重复追加。")
     print("\n澳洲幸运5｜最新数据驱动的下一期五码推荐")
     print("数据源：API68 | 最新已开奖期号：", latest_issue, "| 开奖号：", latest_code)
     print("开奖时间：", latest_time, "| API服务器时间：", server_time or "未提供")
@@ -696,12 +737,20 @@ def main():
     parser.add_argument("--settle", nargs=2, metavar=("ISSUE", "CODE"), help="结算已开奖期号和五位号码")
     args = parser.parse_args()
     # Pyto's Run button normally supplies no command-line arguments.
+    # Dispatch the configured action before any early return.
     if len(sys.argv) == 1:
-        live_api68_run(resolve_data_dir(args.data_dir))
-        return
-        if PYTO_ACTION == "predict": args.predict = True
-        elif PYTO_ACTION == "settle" and PYTO_SETTLE_ISSUE and PYTO_SETTLE_CODE:
+        action = str(PYTO_ACTION).strip().lower()
+        if action == "live":
+            live_api68_run(resolve_data_dir(args.data_dir))
+            return
+        elif action == "predict":
+            args.predict = True
+        elif action == "settle":
+            if not PYTO_SETTLE_ISSUE or not PYTO_SETTLE_CODE:
+                raise SystemExit("PYTO_ACTION='settle' 时必须填写 PYTO_SETTLE_ISSUE 和 PYTO_SETTLE_CODE。")
             args.settle = [PYTO_SETTLE_ISSUE, PYTO_SETTLE_CODE]
+        elif action != "train":
+            raise SystemExit("PYTO_ACTION 只能是 live / train / predict / settle。")
     base = resolve_data_dir(args.data_dir)
     db_path = base / args.db
     report_path = base / args.report
